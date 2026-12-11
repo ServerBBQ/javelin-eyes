@@ -1,0 +1,391 @@
+var maxEyeEmotionChangeDelay = 15000; // Maximum emotion change delay between emotion changes
+var maxConfusedEyeEmotionChangeDelay = 5000; // Maximum emotion change delay when confused
+var minEyeEmotionChangeDelay = 1500; // Minimum emotion change delay
+var secondsTypingThreshold = 30; // After typing for this amount of seconds, trigger very active emotions
+var secondsIdleThreshold = 500; // After not typing for this amount of seconds, trigger sleep
+
+// Heartbeat for checking for script uploads and periods where keyboard is unavailable
+const HEARTBEAT_INTERVAL_MS = 250;
+const HEARTBEAT_TIMEOUT_MS  = 500;
+
+
+// Copy this line to init()
+// startTimer(EYE_TIMER_ID, 1000, 1, @manageEyeEmotions);
+// Run this line on scan code press
+// onKeyPressForEmotion(scanCode);
+
+
+const EYE_TIMER_ID = 13282;
+const BACKSPACE_SCORE_TIMER_ID = 18793;
+const TIMER_ID_HEARTBEAT = 86739;
+
+// Eye emotions copied from the pair script
+const NORMAL = 0;
+const SLEEPING = 1;
+const ANGRY = 2;
+const HYPER = 3;
+const HAPPY = 4;
+const EXCITED = 5;
+const CUTE = 7;
+const CUTEROUND = 8;
+const WEIRD = 9; //both eyelids have same direction
+const ROUND = 10; //circle eyes
+
+// Emotion categories, the first value is the length, then the emotion names
+//                                     Normal Round Weird
+const NEUTRAL_EYE_EMOTIONS =     [[ 03 00     0A    09 ]];
+//                                     Happy  Cute  Cuteround
+const HAPPY_EYE_EMOTIONS =       [[ 03 04     07    08 ]];
+//                                     Happy  Hyper Excited
+const VERY_ACTIVE_EYE_EMOTIONS = [[ 02 04     03    05 ]];
+//                                     Angry
+const ANGRY_EYE_EMOTIONS =       [[ 01 02 ]];
+
+var lastEyeEmotionChange = 0;
+var currentEmotion = NORMAL;
+var confused = 0;
+var happyWords = 0;
+var angryWords = 0;
+var angryScore = 0; // Triggered by pressing backspace key
+var angryScoreDecay = 2; // Decay per second
+var angryScoreThreshold = 20;
+var angryScoreCap = 30;
+var secondsTyping = 0;
+var secondsIdle = 0;
+var currentEyeEmotionChangeDelay = (maxEyeEmotionChangeDelay+minEyeEmotionChangeDelay)/2; // Delay between emotion changes
+var eyesEnabled = 0;
+
+const keyHistoryLength = 10;
+var keyHistory = createBuffer(keyHistoryLength);
+
+// CM = Colemak
+//                      len T  E  S  T
+const TEXT_TEST     = [[ 04 17 08 16 17 ]];
+const TEXT_TEST_CM  = [[ 04 09 0e 07 09 ]];
+//                      len H  A  P  P  Y
+const TEXT_HAPPY    = [[ 05 0b 04 13 13 1c ]];
+const TEXT_HAPPY_CM = [[ 05 0b 04 15 15 12 ]];
+//                      len A  W  E  S  O  M  E
+const TEXT_AWESOME  = [[ 07 04 1a 08 16 12 10 08 ]];
+const TEXT_AWESOME_CM = [[ 07 04 1a 0e 07 33 10 0e ]];
+//                      len T  H  A  N  K
+const TEXT_THANK    = [[ 05 17 0b 04 11 0e ]];
+const TEXT_THANK_CM = [[ 05 09 0b 04 0d 11 ]];
+//                      len N  I  C  E
+const TEXT_NICE     = [[ 04 11 0c 06 08 ]];
+const TEXT_NICE_CM = [[ 04 0d 0f 06 0e ]];
+//                      len L  O  V  E
+const TEXT_LOVE     = [[ 04 0f 12 19 08 ]];
+const TEXT_LOVE_CM = [[ 04 18 33 19 0e ]];
+//                      len G  L  A  D
+const TEXT_GLAD     = [[ 04 0a 0f 04 07 ]];
+const TEXT_GLAD_CM = [[ 04 17 18 04 0a ]];
+//                      len L  O  L
+const TEXT_LOL     = [[ 03 0f 12 0f ]];
+const TEXT_LOL_CM = [[ 03 18 33 18 ]];
+
+func onKeyPressForEmotion(scanCode) {
+  if (!eyesEnabled) {return;}
+  // backspace = angry
+  // ctrl + backspace = angry
+  // all caps = angry
+  // normal typing = chance to be happy
+  // fast typing = very active
+  // idle = sleeping
+  
+  // maybe detect some keywords like
+  // happy, awesome, thanks, thank you, nice, love, glad, lol, :), 
+  // curse words
+  
+  var shiftPressed = isScanCodePressed(SC_L_SHIFT) || isScanCodePressed(SC_R_SHIFT);
+  var ctrlPressed  = isScanCodePressed(SC_L_CTRL)  || isScanCodePressed(SC_R_CTRL);
+  
+  if (scanCode == SC_BACKSPACE) {
+    removeMostRecentKey();
+    angryScore += 4;
+    if (ctrlPressed) { // Control + backspace
+      angryScore += 10;
+      //printValue("control backspack detected", 0);
+    }
+    startTimer(BACKSPACE_SCORE_TIMER_ID, 100, 1, @{
+      if (isScanCodePressed(SC_BACKSPACE)) {
+        angryScore += 4;
+      } else {
+        stopTimer(BACKSPACE_SCORE_TIMER_ID);
+      }
+    });
+  } else if ( // Only add if not a modifier
+    scanCode != SC_L_CTRL &&
+    scanCode != SC_L_SHIFT &&
+    scanCode != SC_L_ALT &&
+    scanCode != SC_L_META &&
+    scanCode != SC_R_CTRL &&
+    scanCode != SC_R_SHIFT &&
+    scanCode != SC_R_ALT &&
+    scanCode != SC_R_META
+  ) {
+    addKeyToHistory(scanCode);
+    checkForTypedWords();
+    if (shiftPressed) {
+      angryScore += 3; // Typing in caps
+      //printValue("caps character detected", 0);
+    }
+  }
+  
+  if (scanCode == SC_Z && ctrlPressed) {
+    angryScore += 9; // Undo
+  }
+}
+
+func addKeyToHistory(scanCode) {
+  // shift everything right
+  for (var i = keyHistoryLength - 1; i > 0; i = i - 1) {
+    keyHistory[i] = keyHistory[i - 1];
+  }
+
+  // insert newest at front
+  keyHistory[0] = scanCode;
+}
+
+func removeMostRecentKey() {
+  // shift everything left
+  for (var i = 0; i < keyHistoryLength - 1; i = i + 1) {
+    keyHistory[i] = keyHistory[i + 1];
+  }
+
+  // clear last slot
+  keyHistory[keyHistoryLength - 1] = 0;
+}
+
+func checkHistoryForWord(buffer) var {
+  var wordLength = buffer[0]; // first element = length
+
+  // iterate over history starting from the newest
+  for (var i = 0; i < wordLength; i = i + 1) {
+    // compare from the last letter of the word to the first
+    if (keyHistory[i] != buffer[wordLength - i]) {
+      return 0; // mismatch found
+    }
+  }
+
+  return 1; // all letters matched
+}
+
+func pickRandomEmotion(buffer) var {
+  var count = buffer[0];
+
+  if (count <= 0) {
+    return NORMAL;
+  }
+
+  // rawRand may be any signed 32-bit number
+  var rawRand = rand();
+
+  // Make it non-negative (unsigned behavior)
+  // This forces rawRand into 0..2^31-1
+  if (rawRand < 0) {
+    rawRand = 0 - rawRand;     // absolute value
+  }
+
+  // Reduce range into 0..count-1
+  var r = rawRand % count;
+
+  // shift into buffer index 1..count
+  var index = r + 1;
+
+  return buffer[index];
+}
+
+func randomBetween(min, max) var {
+  var r = rand();        // get a random number (can be negative)
+  if (r < 0) { r = 0 - r; }  // make positive
+  return (r % (max - min + 1)) + min;
+}
+
+func checkForTypedWords() {
+  if (checkHistoryForWord(TEXT_HAPPY) || checkHistoryForWord(TEXT_HAPPY_CM)) {
+    //printValue("HAPPY detected", 0);
+    happyWords += 1;
+  }
+  if (checkHistoryForWord(TEXT_AWESOME) || checkHistoryForWord(TEXT_AWESOME_CM)) {
+    //printValue("AWESOME detected", 0);
+    happyWords += 1;
+  }
+  if (checkHistoryForWord(TEXT_THANK) || checkHistoryForWord(TEXT_THANK_CM)) {
+    //printValue("THANK detected", 0);
+    happyWords += 1;
+  }
+  if (checkHistoryForWord(TEXT_NICE) || checkHistoryForWord(TEXT_NICE_CM)) {
+    //printValue("NICE detected", 0);
+    happyWords += 1;
+  }
+  if (checkHistoryForWord(TEXT_LOVE) || checkHistoryForWord(TEXT_LOVE_CM)) {
+    //printValue("LOVE detected", 0);
+    happyWords += 1;
+  }
+  if (checkHistoryForWord(TEXT_GLAD) || checkHistoryForWord(TEXT_GLAD_CM)) {
+    //printValue("GLAD detected", 0);
+    happyWords += 1;
+  }
+  if (checkHistoryForWord(TEXT_LOL) || checkHistoryForWord(TEXT_LOL_CM)) {
+    //printValue("LOL detected", 0);
+    happyWords += 1;
+  }
+  
+  if (happyWords > 3) {
+    happyWords = 3;
+  }
+}
+
+func updateEyeVisibility() {
+  var eyesEnabledFlag = #flag(per_layer, "Enable eyes", true);
+  if (eyesEnabledFlag != eyesEnabled) {
+    eyesEnabled = eyesEnabledFlag;
+    if (eyesEnabled) {
+      //console(formatString("pair call_script 13 1 %d %d", currentEmotion, confused));
+      console(formatString(formatString("pair call_script 13 1 %d %%d", currentEmotion), confused));
+      
+      startTimer(TIMER_ID_HEARTBEAT, HEARTBEAT_INTERVAL_MS, 1, @{
+        console(formatString("pair call_script 14 %d", HEARTBEAT_TIMEOUT_MS));
+      });
+    } else {
+      //console(formatString("pair call_script 13 0 %d %d", currentEmotion, confused));
+      console(formatString(formatString("pair call_script 13 0 %d %%d", currentEmotion), confused));
+      
+      // disable heartbeat
+      console(formatString("pair call_script 14 %d", 0));
+      stopTimer(TIMER_ID_HEARTBEAT);
+    }
+
+  }
+}
+
+// keeps track of the emotions and decides what emotion to give
+// called every second
+func manageEyeEmotions() {
+  updateEyeVisibility();
+  if (!eyesEnabled) {return;}
+  
+  if (getWpm(10) > 0) {
+    secondsTyping += 1;
+    secondsIdle = 0;
+  } else {
+    secondsTyping = 0;
+    secondsIdle += 1;
+  }
+  
+  angryScore -= angryScoreDecay;
+  if (angryScore > angryScoreCap) {angryScore = angryScoreCap;}
+  if (angryScore < 0) {angryScore = 0;}
+  
+  if (getTime() - lastEyeEmotionChange < currentEyeEmotionChangeDelay) {return;}
+  var newEmotion = currentEmotion;
+  var newConfused = confused;
+  
+  
+  if (secondsTyping > secondsTypingThreshold) {
+    // Set very active
+    if (secondsTyping < secondsTypingThreshold + currentEyeEmotionChangeDelay/1000) { // prevent changing emotions multiple times during a typing "session"
+      newEmotion = pickRandomEmotion(VERY_ACTIVE_EYE_EMOTIONS);
+    }
+  } else if (happyWords > 0) {
+    // Set happy
+    newEmotion = pickRandomEmotion(HAPPY_EYE_EMOTIONS);
+    happyWords -= 1;
+  } else if (angryWords > 1 || angryScore > angryScoreThreshold) {
+    // Set angry
+    newEmotion = pickRandomEmotion(ANGRY_EYE_EMOTIONS);
+  } else if (secondsIdle > secondsIdleThreshold) {
+    // Set sleep
+    newEmotion = SLEEPING;
+  } else {
+    // set neutral with chance of happy
+    newEmotion = NORMAL;
+    
+        
+    // 1/60 chance of becoming neutral
+    var r = rand();
+    if (r < 0) { r = 0 - r; }     // absolute value
+    if ((r % 60) == 0 && newEmotion == currentEmotion) {
+      newEmotion = pickRandomEmotion(NEUTRAL_EYE_EMOTIONS);
+    }
+    
+    // 1/60 chance of becoming happy
+    r = rand();
+    if (r < 0) { r = 0 - r; }     // absolute value
+    if ((r % 60) == 0 && newEmotion == currentEmotion) {
+      newEmotion = pickRandomEmotion(HAPPY_EYE_EMOTIONS);
+    }
+    
+    // 1/120 chance of becoming angry
+    r = rand();
+    if (r < 0) { r = 0 - r; }     // absolute value
+    if ((r % 120) == 0 && newEmotion == currentEmotion) {
+      newEmotion = pickRandomEmotion(ANGRY_EYE_EMOTIONS);
+    }
+    
+    // 1/480 chance of becoming confused when normal
+    // 1/480 + 1/15 chance of becoming confused when not normal
+    // 1/480 + 1/15 + 1/15 chance of becoming confused when angry
+    // 1/480 + 1/15 + 1/5 chance of becoming confused when weird
+    // 1/3 chance to stay confused if already confused
+    r = rand();
+    if (r < 0) { r = 0 - r; }     // absolute value
+    if (
+      (
+        ((r % 480) == 0)
+        || ((r % 15) == 0 && newEmotion != NORMAL)
+        || ((r % 15) == 0 && newEmotion == ANGRY)
+        || ((r % 5) == 0 && newEmotion == WEIRD)
+        || ((r % 3) == 0 && confused)
+      )
+      && newEmotion != SLEEPING // Can't be confused when sleeping or happy
+      && newEmotion != HAPPY
+    ) {
+      newConfused = 1;
+    } else {
+      newConfused = 0;
+    }
+  }
+  
+  if (newEmotion != currentEmotion || confused != newConfused) {
+    lastEyeEmotionChange = getTime();
+    
+    currentEyeEmotionChangeDelay = randomBetween(minEyeEmotionChangeDelay, maxEyeEmotionChangeDelay);
+    
+    // Instantly wake up when sleeping and instantly change if neutral
+    if (newEmotion == SLEEPING || (newEmotion == NORMAL && !newConfused && !confused)) {
+      currentEyeEmotionChangeDelay = 0;
+    }
+    
+    if (newConfused && currentEyeEmotionChangeDelay > maxConfusedEyeEmotionChangeDelay) {
+      currentEyeEmotionChangeDelay = maxConfusedEyeEmotionChangeDelay;
+    }
+    
+    currentEmotion = newEmotion;
+    confused = newConfused;
+    //printValue(formatString("pair call_script 13 1 %d", newEmotion), 0);
+    //console(formatString("pair call_script 13 1 %d %d", newEmotion, confused));
+    console(formatString(formatString("pair call_script 13 1 %d %%d", newEmotion),  confused));
+  }
+}
+
+#ui(section, "Eye Emotions")
+#ui(button, "Normal",             "console(\"pair call_script 13 1 0 0\");")
+#ui(button, "Normal Confused",    "console(\"pair call_script 13 1 0 1\");")
+#ui(button, "Sleeping",           "console(\"pair call_script 13 1 1 0\");")
+#ui(button, "Angry",              "console(\"pair call_script 13 1 2 0\");")
+#ui(button, "Angry Confused",     "console(\"pair call_script 13 1 2 1\");")
+#ui(button, "Hyper",              "console(\"pair call_script 13 1 3 0\");")
+#ui(button, "Hyper Confused",     "console(\"pair call_script 13 1 3 1\");")
+#ui(button, "Happy",              "console(\"pair call_script 13 1 4 0\");")
+#ui(button, "Excited",            "console(\"pair call_script 13 1 5 0\");")
+#ui(button, "Excited Confused",   "console(\"pair call_script 13 1 5 1\");")
+#ui(button, "Cute",               "console(\"pair call_script 13 1 7 0\");")
+#ui(button, "Cute Confused",      "console(\"pair call_script 13 1 7 1\");")
+#ui(button, "Cute Round",         "console(\"pair call_script 13 1 8 0\");")
+#ui(button, "Cute Round Confused","console(\"pair call_script 13 1 8 1\");")
+#ui(button, "Weird",              "console(\"pair call_script 13 1 9 0\");")
+#ui(button, "Weird Confused",     "console(\"pair call_script 13 1 9 1\");")
+#ui(button, "Round",              "console(\"pair call_script 13 1 10 0\");")
+#ui(button, "Round Confused",     "console(\"pair call_script 13 1 10 1\");")
